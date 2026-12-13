@@ -53,7 +53,10 @@ pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Clien
     let mut builder = Client::builder()
         .user_agent(crate::USER_AGENT)
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(120));
+        // NOTE: do NOT use `.timeout()` here. In reqwest it is a deadline for the WHOLE
+        // request including the streamed body, so every download longer than that would be
+        // aborted mid-transfer. `read_timeout` only fires when the connection goes idle.
+        .read_timeout(Duration::from_secs(60));
     
     // Configure proxy based on settings
     if let Some(proxy) = proxy_settings {
@@ -64,6 +67,14 @@ pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Clien
             }
             "manual" => {
                 // Manual proxy configuration
+                // The bypass list has to be attached to each explicit proxy; setting the
+                // NO_PROXY env var (as this used to) is ignored for explicit proxies and
+                // mutates process-global state.
+                let no_proxy_list = proxy
+                    .no_proxy
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(reqwest::NoProxy::from_string);
                 if let Some(ref http_proxy) = proxy.http_proxy {
                     if !http_proxy.is_empty() {
                         let mut proxy_builder = reqwest::Proxy::http(http_proxy)
@@ -76,7 +87,7 @@ pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Clien
                             }
                         }
                         
-                        builder = builder.proxy(proxy_builder);
+                        builder = builder.proxy(proxy_builder.no_proxy(no_proxy_list.clone()));
                     }
                 }
                 
@@ -91,14 +102,7 @@ pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Clien
                             }
                         }
                         
-                        builder = builder.proxy(proxy_builder);
-                    }
-                }
-                
-                // Set no_proxy if configured
-                if let Some(ref no_proxy) = proxy.no_proxy {
-                    if !no_proxy.is_empty() {
-                        std::env::set_var("NO_PROXY", no_proxy);
+                        builder = builder.proxy(proxy_builder.no_proxy(no_proxy_list.clone()));
                     }
                 }
             }

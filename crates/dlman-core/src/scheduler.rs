@@ -73,8 +73,14 @@ impl QueueScheduler {
                             continue;
                         }
                         
-                        // Check if today is in the scheduled days
-                        if !schedule.days.contains(&current_day) {
+                        // The start is bound to the scheduled day. The stop is bound to the
+                        // day the run *started* on, which for an overnight schedule
+                        // (e.g. 23:00 -> 06:00) is yesterday. Checking only "today" made
+                        // such queues never stop when the following day wasn't selected.
+                        let start_day_ok = schedule.days.contains(&current_day);
+                        let stop_day = stop_belongs_to_day(schedule.start_time, schedule.stop_time, current_day);
+                        let stop_day_ok = schedule.days.contains(&stop_day);
+                        if !start_day_ok && !stop_day_ok {
                             continue;
                         }
                         
@@ -82,7 +88,7 @@ impl QueueScheduler {
                         
                         // Check if we should start
                         if let Some(start_time) = schedule.start_time {
-                            if !is_running && is_time_to_start(current_time, start_time) {
+                            if start_day_ok && !is_running && is_time_to_start(current_time, start_time) {
                                 info!("Scheduler: Starting queue '{}' at scheduled time {}", queue.name, start_time);
                                 if let Err(e) = queue_manager.start_queue(core.clone(), queue.id).await {
                                     warn!("Failed to start scheduled queue '{}': {}", queue.name, e);
@@ -94,7 +100,7 @@ impl QueueScheduler {
                         
                         // Check if we should stop
                         if let Some(stop_time) = schedule.stop_time {
-                            if is_running && is_time_to_stop(current_time, stop_time) {
+                            if stop_day_ok && is_running && is_time_to_stop(current_time, stop_time) {
                                 info!("Scheduler: Stopping queue '{}' at scheduled time {}", queue.name, stop_time);
                                 if let Err(e) = stop_queue_downloads(core.clone(), queue.id).await {
                                     warn!("Failed to stop scheduled queue '{}': {}", queue.name, e);
@@ -116,6 +122,15 @@ impl QueueScheduler {
         let mut running = self.running.write().await;
         *running = false;
         info!("Stopping queue scheduler");
+    }
+}
+
+/// Which scheduled day does a stop that fires on `today` belong to?
+/// For an overnight schedule (stop time <= start time) the run began yesterday.
+fn stop_belongs_to_day(start: Option<NaiveTime>, stop: Option<NaiveTime>, today: Weekday) -> Weekday {
+    match (start, stop) {
+        (Some(s), Some(e)) if e <= s => today.pred(),
+        _ => today,
     }
 }
 
@@ -163,7 +178,9 @@ pub fn time_until_next_start(queue: &Queue) -> Option<Duration> {
     let current_day = now.weekday();
     
     // Check each day starting from today
-    for day_offset in 0u32..7 {
+    // 0..=7: offset 7 is the *same* weekday next week. Without it, a schedule with a
+    // single active day whose start time has already passed today returned `None`.
+    for day_offset in 0u32..=7 {
         let check_day = match (current_day.num_days_from_monday() + day_offset) % 7 {
             0 => Weekday::Mon,
             1 => Weekday::Tue,
@@ -219,5 +236,43 @@ pub fn format_duration_until(duration: Duration) -> String {
         let days = hours / 24;
         let remaining_hours = hours % 24;
         format!("{}d {}h", days, remaining_hours)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(h: u32, m: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn overnight_stop_belongs_to_previous_day() {
+        assert_eq!(stop_belongs_to_day(Some(t(23, 0)), Some(t(6, 0)), Weekday::Sat), Weekday::Fri);
+        assert_eq!(stop_belongs_to_day(Some(t(0, 0)), Some(t(6, 0)), Weekday::Sat), Weekday::Sat);
+        assert_eq!(stop_belongs_to_day(None, Some(t(6, 0)), Weekday::Sat), Weekday::Sat);
+    }
+
+    #[test]
+    fn single_weekday_schedule_wraps_to_next_week() {
+        use dlman_types::Schedule;
+        let today = Local::now().weekday();
+        let now = Local::now().time();
+        // A start time that has already passed today (skip when run right after midnight).
+        if now < t(0, 5) {
+            return;
+        }
+        let queue_start = NaiveTime::from_hms_opt(0, 1, 0).unwrap();
+        let mut q = Queue::new("t".to_string());
+        q.schedule = Some(Schedule {
+            enabled: true,
+            start_time: Some(queue_start),
+            stop_time: None,
+            days: vec![today],
+        });
+        let d = time_until_next_start(&q).expect("must find next week's slot");
+        assert!(d.as_secs() > 6 * 24 * 3600, "got {:?}", d);
+        assert!(d.as_secs() <= 7 * 24 * 3600);
     }
 }
