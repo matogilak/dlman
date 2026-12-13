@@ -90,7 +90,14 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+            Ok(ref ev @ (Event::Start(_) | Event::Empty(_))) => {
+                // A self-closing tag (`<Representation ... />`) arrives as `Empty` and is
+                // NEVER followed by an `End` event, so it has to be finalised right here.
+                let is_empty = matches!(ev, Event::Empty(_));
+                let e = match ev {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 match name.as_str() {
                     "MPD" => {
@@ -216,6 +223,24 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                         }
                     }
                     _ => {}
+                }
+                if is_empty {
+                    match name.as_str() {
+                        "Representation" => {
+                            if let Some(r) = current_rep.take() {
+                                if let Some(ref mut a) = current_as {
+                                    a.representations.push(r);
+                                }
+                            }
+                        }
+                        "AdaptationSet" => {
+                            if let Some(a) = current_as.take() {
+                                adaptation_sets.push(a);
+                            }
+                        }
+                        "SegmentList" => in_segment_list = false,
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::Text(ref t)) => {
@@ -502,6 +527,31 @@ mod tests {
         assert_eq!(sets[0].representations.len(), 2);
         assert_eq!(sets[0].representations[0].height, Some(720));
         assert_eq!(sets[0].representations[1].height, Some(480));
+    }
+
+    #[test]
+    fn test_parse_mpd_mixed_self_closing_and_nested() {
+        let xml = r#"<?xml version="1.0"?>
+<MPD mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="a" bandwidth="1" height="1080"/>
+      <Representation id="b" bandwidth="2" height="720">
+        <SegmentTemplate media="s-$Number$.m4s" initialization="i.m4s" duration="2000" timescale="1000"/>
+      </Representation>
+      <Representation id="c" bandwidth="3" height="360"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <Representation id="d" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let (sets, _) = parse_mpd(xml).unwrap();
+        assert_eq!(sets.len(), 2);
+        let ids: Vec<_> = sets[0].representations.iter().map(|r| r.id.clone().unwrap()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(sets[0].representations[1].seg_tpl_duration, 2000);
+        assert_eq!(sets[1].representations.len(), 1);
     }
 
     #[test]
