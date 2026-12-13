@@ -12,10 +12,11 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        State, WebSocketUpgrade,
+        Request, State, WebSocketUpgrade,
     },
-    http::{header, Method},
-    response::IntoResponse,
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -27,7 +28,49 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, RwLock};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Is this `Origin` allowed to talk to the local integration server?
+///
+/// The server listens on loopback and has no authentication, so without this
+/// check ANY web page the user visits could call it (CORS does not apply to
+/// WebSockets, and "simple" POSTs reach the handler even without CORS). Only
+/// the browser extension and the app's own webview are trusted. Requests that
+/// carry no `Origin` header at all (curl, the CLI, native clients) are not
+/// browser-initiated cross-site requests and are allowed.
+fn is_trusted_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    // An Origin has no path, but be defensive about stray slashes.
+    let authority = rest.split('/').next().unwrap_or("");
+    match scheme {
+        // Browser extensions: the "host" is the extension id/UUID.
+        "chrome-extension" | "moz-extension" | "safari-web-extension" => !authority.is_empty(),
+        // The app's own webview (and the dev server). Compare the HOST exactly —
+        // a prefix check would accept e.g. `http://localhost.evil.com`.
+        "tauri" | "http" | "https" => {
+            let host = match authority.rsplit_once(':') {
+                Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+                _ => authority,
+            };
+            matches!(host, "localhost" | "127.0.0.1" | "tauri.localhost")
+        }
+        _ => false,
+    }
+}
+
+/// Reject browser requests coming from untrusted web origins (HTTP + WebSocket).
+async fn origin_guard(req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let trusted = origin.to_str().map(is_trusted_origin).unwrap_or(false);
+        if !trusted {
+            tracing::warn!("Rejected request from untrusted origin: {:?}", origin);
+            return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+        }
+    }
+    next.run(req).await
+}
 
 // ============================================================================
 // Request/Response types
@@ -137,7 +180,11 @@ impl BrowserServer {
         }));
 
         let cors = CorsLayer::new()
-            .allow_origin(Any)
+            .allow_origin(AllowOrigin::predicate(
+                |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
+                    origin.to_str().map(is_trusted_origin).unwrap_or(false)
+                },
+            ))
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
             .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
@@ -159,6 +206,7 @@ impl BrowserServer {
             .route("/api/media/download", post(handle_media_download))
             // WebSocket for real-time events (optional)
             .route("/ws", get(handle_websocket))
+            .layer(middleware::from_fn(origin_guard))
             .layer(cors)
             .with_state(shared_state);
 
@@ -540,7 +588,17 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
 
     let event_tx = tx.clone();
     let forward_task = tokio::spawn(async move {
-        while let Ok(event) = event_rx.recv().await {
+        loop {
+            let event = match event_rx.recv().await {
+                Ok(event) => event,
+                // A slow consumer missed some (progress) events. That is harmless —
+                // keep forwarding instead of silently killing the stream.
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!("WS event forwarder lagged, skipped {} events", skipped);
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             let ws_event = match &event {
                 CoreEvent::DownloadProgress {
                     id,
@@ -613,9 +671,10 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
                 }
                 // All other operations go through HTTP REST — WS is events-only
             }
-            Ok(Message::Ping(data)) => {
-                let _ = ping_tx.send(String::from_utf8_lossy(&data).to_string()).await;
-            }
+            // Protocol-level Ping frames are answered with Pong automatically by
+            // axum/tungstenite; echoing the payload as a *text* message (as this
+            // used to) only sends garbage to the extension.
+            Ok(Message::Ping(_)) => {}
             Ok(Message::Close(_)) => break,
             Err(_) => break,
             _ => {}
@@ -625,4 +684,30 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
     // Cleanup
     forward_task.abort();
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_trusted_origin;
+
+    #[test]
+    fn trusts_extensions_and_own_webview() {
+        assert!(is_trusted_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_trusted_origin("moz-extension://1234-5678"));
+        assert!(is_trusted_origin("tauri://localhost"));
+        assert!(is_trusted_origin("http://tauri.localhost"));
+        assert!(is_trusted_origin("http://localhost:1420"));
+        assert!(is_trusted_origin("http://127.0.0.1:7899"));
+    }
+
+    #[test]
+    fn rejects_web_pages_and_lookalikes() {
+        assert!(!is_trusted_origin("https://evil.example"));
+        assert!(!is_trusted_origin("http://localhost.evil.com"));
+        assert!(!is_trusted_origin("http://127.0.0.1.evil.com:80"));
+        assert!(!is_trusted_origin("http://evil.com/localhost"));
+        assert!(!is_trusted_origin("null"));
+        assert!(!is_trusted_origin("file://"));
+        assert!(!is_trusted_origin("chrome-extension://"));
+    }
 }

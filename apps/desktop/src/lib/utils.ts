@@ -12,11 +12,14 @@ export function cn(...inputs: ClassValue[]) {
  * Format bytes to human readable string
  */
 export function formatBytes(bytes: number, decimals = 2): string {
-  if (bytes === 0) return "0 B";
+  // Guard against NaN / Infinity / negatives, which previously produced "NaN undefined".
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
 
   const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ["B", "KB", "MB", "GB", "TB", "PB"];
+  // Clamp the index: values below 1 byte gave i = -1 and values above the table gave
+  // an out-of-range index, both rendering as "undefined".
+  const i = Math.min(Math.max(Math.floor(Math.log(bytes) / Math.log(k)), 0), sizes.length - 1);
 
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(decimals))} ${sizes[i]}`;
 }
@@ -32,14 +35,17 @@ export function formatSpeed(bytesPerSecond: number): string {
  * Format duration in seconds to human readable string
  */
 export function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
+  if (!Number.isFinite(seconds) || seconds < 0) return "--";
+  // Fractional ETAs used to leak through, e.g. "12.345678s" or "3m 7.2s".
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) {
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
     return `${mins}m ${secs}s`;
   }
-  const hours = Math.floor(seconds / 3600);
-  const mins = Math.floor((seconds % 3600) / 60);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
   return `${hours}h ${mins}m`;
 }
 
@@ -50,8 +56,14 @@ export function extractFilename(url: string): string {
   try {
     const urlObj = new URL(url);
     const pathname = urlObj.pathname;
-    const filename = pathname.split("/").pop();
-    return filename || "download";
+    const raw = pathname.split("/").pop();
+    if (!raw) return "download";
+    // "my%20file.zip" should read "my file.zip"; malformed escapes must not throw.
+    try {
+      return decodeURIComponent(raw) || "download";
+    } catch {
+      return raw;
+    }
   } catch {
     return "download";
   }
@@ -78,7 +90,21 @@ export function generateId(): string {
 export function parseUrls(text: string): string[] {
   const urlRegex = /https?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
   const matches = text.match(urlRegex);
-  return matches ? [...new Set(matches)] : [];
+  if (!matches) return [];
+  // Pasted prose often glues punctuation to the link: "see https://a.com/f.zip)." or
+  // "<https://a.com>,". Strip trailing sentence punctuation (and an unmatched ")").
+  const cleaned = matches
+    .map((u) => {
+      let url = u;
+      const unbalancedParen = (x: string) =>
+        x.endsWith(")") && x.split(")").length > x.split("(").length;
+      while (/[.,;:!?'"]$/.test(url) || unbalancedParen(url)) {
+        url = url.slice(0, -1);
+      }
+      return url;
+    })
+    .filter((u) => /^https?:\/\/[^/]+/i.test(u));
+  return [...new Set(cleaned)];
 }
 
 /**

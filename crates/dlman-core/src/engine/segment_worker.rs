@@ -159,6 +159,17 @@ impl SegmentWorker {
                     "Resuming segment {} from byte {}",
                     self.segment.index, existing_size
                 );
+            } else {
+                // The leftover file is larger than the segment it should hold, so it is
+                // stale/corrupt. Start over; otherwise the old tail would survive the
+                // overwrite and end up inside the merged file.
+                info!(
+                    "Segment {} temp file ({} bytes) exceeds segment size, restarting",
+                    self.segment.index, existing_size
+                );
+                file.set_len(0).await?;
+                file.seek(std::io::SeekFrom::Start(0)).await?;
+                self.segment.downloaded = 0;
             }
         }
         
@@ -168,7 +179,10 @@ impl SegmentWorker {
         let unknown_size = end_byte == u64::MAX;
         
         // For unknown size, we don't know if we're done until the stream ends
-        if !unknown_size && start_byte >= end_byte {
+        // The range is inclusive (`end` is the last byte), so the segment is only done
+        // once we are PAST `end`. `>=` skipped the last byte of a resumed segment and
+        // never downloaded 1-byte files at all.
+        if !unknown_size && start_byte > end_byte {
             // Already complete
             self.segment.complete = true;
             self.db
@@ -239,6 +253,41 @@ impl SegmentWorker {
             });
         }
         
+        // We sent a Range header whenever the size is known or we are resuming. A server
+        // that ignores it answers `200 OK` with the WHOLE file. Writing that into a
+        // segment silently corrupts the download, so handle it explicitly.
+        let range_requested = !unknown_size || start_byte > 0;
+        if range_requested && status.as_u16() != 206 {
+            if self.segment.start != 0 {
+                return Err(DlmanError::ServerError {
+                    status: status.as_u16(),
+                    message: format!(
+                        "Server ignored the Range header for segment {}; it cannot be downloaded in parts or resumed",
+                        self.segment.index
+                    ),
+                });
+            }
+            // The body starts at byte 0, which is where this segment starts. Discard any
+            // partial data and take the stream from the beginning.
+            if self.segment.downloaded > 0 {
+                info!(
+                    "Server ignored Range on resume for segment {}, restarting it from 0",
+                    self.segment.index
+                );
+                let discarded = self.segment.downloaded;
+                let _ = self.downloaded_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(discarded))
+                });
+                self.segment.downloaded = 0;
+                file.set_len(0).await?;
+                file.seek(std::io::SeekFrom::Start(0)).await?;
+            }
+        }
+        let start_byte = self.segment.start + self.segment.downloaded;
+        // Never write past the end of the segment, even if the server sends more bytes
+        // than requested (e.g. a 200 with the full file for the first segment).
+        let max_bytes = if unknown_size { u64::MAX } else { self.segment.size() };
+
         // If we have unknown size, try to detect it from response headers
         if unknown_size {
             // Try Content-Range first (for 206 responses): "bytes 0-X/12345"
@@ -293,7 +342,14 @@ impl SegmentWorker {
                 return Err(DlmanError::Paused);
             }
             
-            let chunk = chunk_result?;
+            let mut chunk = chunk_result?;
+            let remaining = max_bytes.saturating_sub(self.segment.downloaded);
+            if remaining == 0 {
+                break; // segment is full; ignore any surplus bytes
+            }
+            if chunk.len() as u64 > remaining {
+                chunk.truncate(remaining as usize);
+            }
             let chunk_len = chunk.len() as u64;
             
             // Apply rate limiting
@@ -354,5 +410,129 @@ impl SegmentWorker {
             .await?;
         
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    /// Tiny HTTP server. `honor_range == false` mimics a server that ignores `Range`
+    /// and always answers `200 OK` with the whole body.
+    async fn serve(body: Vec<u8>, honor_range: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let range = req.lines().find_map(|l| l.strip_prefix("range: bytes="));
+                    let (status, slice, extra) = match (range, honor_range) {
+                        (Some(r), true) => {
+                            let (a, b) = r.trim().split_once('-').unwrap();
+                            let a: usize = a.parse().unwrap();
+                            let b: usize = b.parse().unwrap_or(body.len() - 1);
+                            (
+                                "206 Partial Content",
+                                body[a..=b.min(body.len() - 1)].to_vec(),
+                                format!("Content-Range: bytes {}-{}/{}\r\n", a, b, body.len()),
+                            )
+                        }
+                        _ => ("200 OK", body.clone(), String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                        status,
+                        slice.len(),
+                        extra
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&slice).await;
+                });
+            }
+        });
+        format!("http://{}/f.bin", addr)
+    }
+
+    async fn run_segment(url: String, seg: Segment, pre: Option<Vec<u8>>) -> Result<Vec<u8>, DlmanError> {
+        let dir = tempfile_dir();
+        let id = Uuid::new_v4();
+        let db = DownloadDatabase::new(dir.join("t.db")).await.unwrap();
+        if let Some(pre) = pre {
+            std::fs::write(dir.join(format!("{}_segment_{}.part", id, seg.index)), pre).unwrap();
+        }
+        let (tx, _rx) = broadcast::channel(16);
+        let w = SegmentWorker::new(
+            id,
+            seg,
+            url,
+            dir.clone(),
+            Client::new(),
+            RateLimiter::unlimited(),
+            db,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let res = w.run().await?;
+        Ok(std::fs::read(res.path).unwrap())
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dlman-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn data(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn one_byte_file_is_actually_downloaded() {
+        let body = data(1);
+        let url = serve(body.clone(), true).await;
+        let got = run_segment(url, Segment::new(0, 0, 0), None).await.unwrap();
+        assert_eq!(got, body);
+    }
+
+    #[tokio::test]
+    async fn resume_with_one_byte_left_fetches_the_last_byte() {
+        let body = data(100);
+        let url = serve(body.clone(), true).await;
+        let got = run_segment(url, Segment::new(0, 0, 99), Some(body[..99].to_vec())).await.unwrap();
+        assert_eq!(got, body);
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_does_not_corrupt_first_segment() {
+        let body = data(1000);
+        let url = serve(body.clone(), false).await;
+        // first half of the file; server returns all 1000 bytes with 200
+        let got = run_segment(url, Segment::new(0, 0, 499), None).await.unwrap();
+        assert_eq!(got, body[..500].to_vec());
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_fails_later_segments_instead_of_corrupting() {
+        let body = data(1000);
+        let url = serve(body, false).await;
+        let err = run_segment(url, Segment::new(1, 500, 999), None).await.unwrap_err();
+        assert!(matches!(err, DlmanError::ServerError { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_stale_part_file_is_discarded() {
+        let body = data(100);
+        let url = serve(body.clone(), true).await;
+        let got = run_segment(url, Segment::new(0, 0, 99), Some(vec![9u8; 500])).await.unwrap();
+        assert_eq!(got, body);
     }
 }

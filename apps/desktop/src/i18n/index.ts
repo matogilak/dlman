@@ -4,6 +4,7 @@ import { DEFAULT_LOCALE } from "./config";
 import { applyLocale, bootLanguage, bootFont } from "./apply";
 import en from "./locales/en/translation.json";
 import fa from "./locales/fa/translation.json";
+import cs from "./locales/cs/translation.json";
 import zhCN from "./locales/zh-CN/translation.json";
 
 /**
@@ -14,6 +15,7 @@ import zhCN from "./locales/zh-CN/translation.json";
 export const resources = {
   en: { translation: en },
   fa: { translation: fa },
+  cs: { translation: cs },
   "zh-CN": { translation: zhCN },
 } as const;
 
